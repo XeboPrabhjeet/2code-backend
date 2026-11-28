@@ -1,0 +1,6 @@
+# Caddy gets and renews the Let's Encrypt certificate for API_DOMAIN automatically,
+# and proxies WebSockets (Socket.IO) without extra config.
+{$API_DOMAIN} {
+	encode gzip
+	reverse_proxy localhost:5001
+}
