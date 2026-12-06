@@ -28,6 +28,12 @@ export const env = {
   jwtSecret: requiredInProduction('JWT_SECRET', 'dev-only-insecure-secret'),
   /* A room token outlives a long pairing session but not forever. */
   jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? '12h',
+  /* Sign-in (account) tokens last much longer than room tokens. */
+  accountTokenExpiresIn: process.env.ACCOUNT_TOKEN_EXPIRES_IN ?? '30d',
+  /* OAuth client ID from Google Cloud Console; Google sign-in is off without it. */
+  googleClientId: process.env.GOOGLE_CLIENT_ID ?? '',
+  /* An ended session nobody saved is deleted after this many days. */
+  endedSessionRetentionDays: Number(process.env.ENDED_SESSION_RETENTION_DAYS ?? 30),
 
   /* Idle rooms are reaped by a Mongo TTL index on `lastActiveAt`. */
   roomTtlSeconds: Number(process.env.ROOM_TTL_SECONDS ?? 60 * 60 * 24),

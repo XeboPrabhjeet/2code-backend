@@ -14,6 +14,11 @@ export async function connectDb(): Promise<void> {
 
   log.info({ db: mongoose.connection.name }, 'connected');
 
+  /* Imported lazily so models register after the connection settings above. */
+  const { migrateRoomIndexes } = await import('../models/room.model');
+
+  await migrateRoomIndexes().catch((err: unknown) => log.error({ err }, 'room index migration failed'));
+
   mongoose.connection.on('error', (err) => {
     log.error({ err }, 'connection error');
   });

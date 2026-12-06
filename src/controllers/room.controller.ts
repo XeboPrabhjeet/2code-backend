@@ -30,7 +30,7 @@ function parseIdentity(body: unknown): { name: string } {
 
 export async function postRoom(req: Request, res: Response): Promise<void> {
   const { name } = parseIdentity(req.body);
-  const { room, token, participantId } = await createRoom(name);
+  const { room, token, participantId } = await createRoom(name, req.userId ?? null);
 
   res.status(201).json({
     token,
@@ -41,7 +41,11 @@ export async function postRoom(req: Request, res: Response): Promise<void> {
 
 export async function postJoinRoom(req: Request, res: Response): Promise<void> {
   const { name } = parseIdentity(req.body);
-  const { room, token, participantId, removedIds } = await joinRoom(req.params.roomId, name);
+  const { room, token, participantId, removedIds } = await joinRoom(
+    req.params.roomId,
+    name,
+    req.userId ?? null,
+  );
   const publicRoom = toPublicRoom(room);
 
   /* Joining may have cleared out a guest who had been gone for a while. */

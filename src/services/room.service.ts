@@ -3,6 +3,7 @@ import { DEFAULT_CPP_SOURCE, RoomModel, type Participant, type RoomDoc } from '.
 import { newParticipantId, newRoomId } from '../utils/ids';
 import { conflict, forbidden, notFound } from '../utils/httpError';
 import { signRoomToken } from '../utils/token';
+import { deleteHistory, flushCodeEdits, logEvent, setHistoryExpiry } from './sessionLog.service';
 import { discardSourceSave, flushSourceSave } from './sourcePersistence';
 
 export interface PublicRoom {
@@ -21,6 +22,10 @@ export interface PublicRoom {
     admitted: boolean;
   }>;
   capacity: number;
+  /* Owned by an account: ending it keeps the code and history instead of deleting them. */
+  persistent: boolean;
+  /* Accounts that saved this session (compare with your own account id). */
+  savedBy: string[];
 }
 
 export function toPublicRoom(room: RoomDoc): PublicRoom {
@@ -40,6 +45,8 @@ export function toPublicRoom(room: RoomDoc): PublicRoom {
       admitted: p.admitted !== false,
     })),
     capacity: env.roomCapacity,
+    persistent: !room.ephemeral,
+    savedBy: [...(room.savedByUserIds ?? [])],
   };
 }
 
@@ -63,7 +70,9 @@ async function allocateRoomId(): Promise<string> {
   throw conflict('Could not allocate a free room code, please retry');
 }
 
-export async function createRoom(name: string) {
+/* userId: the signed-in creator. Without one it's a guest room that is
+   deleted (code and all) when its owner leaves. */
+export async function createRoom(name: string, userId: string | null = null) {
   const roomId = await allocateRoomId();
   const ownerId = newParticipantId();
 
@@ -72,12 +81,18 @@ export async function createRoom(name: string) {
     ownerId,
     editorId: ownerId,
     source: DEFAULT_CPP_SOURCE,
-    participants: [{ participantId: ownerId, name, role: 'owner', connected: false }],
+    participants: [{ participantId: ownerId, name, role: 'owner', connected: false, userId }],
+    ownerUserId: userId,
+    memberUserIds: userId ? [userId] : [],
+    memberNames: [name],
+    ephemeral: !userId,
   });
+
+  logEvent(roomId, 'session.created', `${name} created the room`, name);
 
   return {
     room,
-    token: signRoomToken({ roomId, participantId: ownerId, role: 'owner' }),
+    token: signRoomToken({ roomId, participantId: ownerId, role: 'owner', userId }),
     participantId: ownerId,
   };
 }
@@ -88,6 +103,8 @@ export const PRESENCE_GRACE_MS = env.presenceGraceMs;
 export interface PresenceOutcome {
   /* Guests dropped from the room after being offline too long. */
   removedIds: string[];
+  /* Same people, by name, for the history log. */
+  removedNames: string[];
   /* Set when the edit lock moved off an offline owner to this participant. */
   newEditorId: string | null;
 }
@@ -100,9 +117,9 @@ export function applyPresenceRules(room: RoomDoc, now = Date.now()): PresenceOut
   const expired = (p: Participant) =>
     !p.connected && p.disconnectedAt != null && now - p.disconnectedAt.getTime() >= PRESENCE_GRACE_MS;
 
-  const removedIds = room.participants
-    .filter((p: Participant) => p.role === 'guest' && expired(p))
-    .map((p: Participant) => p.participantId);
+  const removed = room.participants.filter((p: Participant) => p.role === 'guest' && expired(p));
+  const removedIds = removed.map((p: Participant) => p.participantId);
+  const removedNames = removed.map((p: Participant) => p.name);
 
   for (const id of removedIds) dropParticipant(room, id);
 
@@ -121,7 +138,7 @@ export function applyPresenceRules(room: RoomDoc, now = Date.now()): PresenceOut
     }
   }
 
-  return { removedIds, newEditorId };
+  return { removedIds, removedNames, newEditorId };
 }
 
 /* Removes someone from the participant list and tidies the lock state. */
@@ -134,8 +151,11 @@ function dropParticipant(room: RoomDoc, participantId: string): void {
   if (room.pendingEditRequestBy === participantId) room.pendingEditRequestBy = null;
 }
 
-export async function joinRoom(roomId: string, name: string) {
+export async function joinRoom(roomId: string, name: string, userId: string | null = null) {
   const room = await getRoomOrThrow(roomId);
+
+  if (room.status === 'ended') throw notFound('This session has ended. Ask the owner to reopen it.');
+
   /* A guest who vanished long ago shouldn't keep the seat taken. */
   const presence = applyPresenceRules(room);
 
@@ -157,14 +177,20 @@ export async function joinRoom(roomId: string, name: string) {
        never opens the room doesn't hold the seat forever. */
     disconnectedAt: new Date(),
     joinedAt: new Date(),
+    userId,
   });
   room.lastActiveAt = new Date();
 
+  if (userId && !room.memberUserIds.includes(userId)) room.memberUserIds.push(userId);
+  if (!room.memberNames.includes(name)) room.memberNames.push(name);
+
   await room.save();
+
+  logEvent(room.roomId, 'participant.waiting', `${name} asked to join`, name);
 
   return {
     room,
-    token: signRoomToken({ roomId: room.roomId, participantId, role: 'guest' }),
+    token: signRoomToken({ roomId: room.roomId, participantId, role: 'guest', userId }),
     participantId,
     removedIds: presence.removedIds,
   };
@@ -173,6 +199,8 @@ export async function joinRoom(roomId: string, name: string) {
 export type ConnectResult =
   | { status: 'ok'; room: RoomDoc }
   | { status: 'no-room' }
+  /* The owner ended it; it's kept in their sessions but nobody can be in it. */
+  | { status: 'ended' }
   /* The token is valid but they were removed (kicked, left, or timed out). */
   | { status: 'not-member' };
 
@@ -187,6 +215,7 @@ export async function setConnected(
   const room = await RoomModel.findOne({ roomId });
 
   if (!room) return { status: 'no-room' };
+  if (room.status === 'ended') return { status: 'ended' };
 
   const participant = room.participants.find(
     (p: Participant) => p.participantId === participantId,
@@ -257,10 +286,51 @@ export function isAdmitted(room: RoomDoc, participantId: string): boolean {
   return Boolean(p && p.admitted !== false);
 }
 
-/* The owner leaving ends the room: the code is deleted with it. */
-export async function closeRoom(roomId: string): Promise<void> {
-  discardSourceSave(roomId);
-  await RoomModel.deleteOne({ roomId });
+/* The owner leaving ends the room. A guest room is deleted with its code.
+   An account room is kept as an ended session, with its code and history:
+   forever if someone saved it, otherwise for endedSessionRetentionDays. */
+export async function closeRoom(roomId: string, ownerName: string): Promise<'deleted' | 'ended'> {
+  const room = await RoomModel.findOne({ roomId });
+
+  if (!room) return 'deleted';
+
+  if (room.ephemeral) {
+    discardSourceSave(roomId);
+    await RoomModel.deleteOne({ roomId });
+    await deleteHistory(roomId);
+    return 'deleted';
+  }
+
+  flushCodeEdits(roomId);
+  await flushSourceSave(roomId);
+
+  const fresh = (await RoomModel.findOne({ roomId })) ?? room;
+  const expiresAt = fresh.savedByUserIds.length
+    ? null
+    : new Date(Date.now() + env.endedSessionRetentionDays * 24 * 60 * 60 * 1000);
+
+  fresh.status = 'ended';
+  fresh.endedAt = new Date();
+  fresh.expiresAt = expiresAt;
+  fresh.pendingEditRequestBy = null;
+  fresh.editorId = fresh.ownerId;
+  /* Only the owner's seat survives, so reopening starts clean. */
+  for (let i = fresh.participants.length - 1; i >= 0; i -= 1) {
+    const p = fresh.participants[i];
+
+    if (p.participantId !== fresh.ownerId) {
+      fresh.participants.splice(i, 1);
+    } else {
+      p.connected = false;
+      p.disconnectedAt = new Date();
+    }
+  }
+  await fresh.save();
+
+  logEvent(roomId, 'session.ended', `${ownerName} ended the session`, ownerName);
+  await setHistoryExpiry(roomId, expiresAt);
+
+  return 'ended';
 }
 
 /* Re-runs the presence rules against the stored room; null when nothing changed. */

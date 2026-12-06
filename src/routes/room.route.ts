@@ -6,14 +6,16 @@ import {
   postJoinRoom,
   postRoom,
 } from '../controllers/room.controller';
+import { optionalAccount } from '../middleware/requireAccount';
 import { requireMatchingRoom, requireRoomAuth } from '../middleware/requireRoomAuth';
 import { asyncHandler } from '../utils/asyncHandler';
 
 const router = Router();
 
-router.post('/', asyncHandler(postRoom));
+/* Signed-in users get rooms that are kept as sessions; guests get throwaway rooms. */
+router.post('/', optionalAccount, asyncHandler(postRoom));
 router.get('/:roomId', asyncHandler(getRoomSummary));
-router.post('/:roomId/join', asyncHandler(postJoinRoom));
+router.post('/:roomId/join', optionalAccount, asyncHandler(postJoinRoom));
 
 router.get(
   '/:roomId/state',

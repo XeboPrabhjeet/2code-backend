@@ -25,6 +25,8 @@ export const SERVER_EVENTS = {
   /* Sent to one person who is no longer a member (kicked or timed out). */
   roomRemoved: 'room:removed',
   notice: 'room:notice',
+  /* Room details changed outside a socket action (e.g. someone saved it). */
+  roomUpdated: 'room:updated',
   /* Sent to a guest waiting in the lobby. */
   lobbyState: 'lobby:state',
   joinAdmitted: 'join:admitted',

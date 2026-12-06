@@ -16,7 +16,9 @@ import {
   setConnected,
   toPublicRoom,
 } from '../services/room.service';
+import { flushCodeEdits, logEvent, trackCodeChange } from '../services/sessionLog.service';
 import { scheduleSourceSave } from '../services/sourcePersistence';
+import type { ConnectResult } from '../services/room.service';
 import { childLogger } from '../utils/logger';
 import { verifyRoomToken, type RoomTokenPayload } from '../utils/token';
 import { CLIENT_EVENTS, SERVER_EVENTS } from './events';
@@ -73,6 +75,52 @@ function cancelPresenceCheck(roomId: string, participantId: string): void {
   presenceTimers.delete(key);
 }
 
+/* --- Live presence --------------------------------------------------------
+   Which sockets each person has open right now, kept in memory and updated
+   synchronously on connect/disconnect. The stored "connected" flag is then
+   written from this, one write at a time per person, so a slow "went offline"
+   save can never land after a newer "came back" and leave them shown offline. */
+const liveSockets = new Map<string, Set<string>>();
+const presenceQueue = new Map<string, Promise<unknown>>();
+
+const presenceKey = (roomId: string, participantId: string) => `${roomId}:${participantId}`;
+
+function isLive(roomId: string, participantId: string): boolean {
+  return (liveSockets.get(presenceKey(roomId, participantId))?.size ?? 0) > 0;
+}
+
+function syncPresence(roomId: string, participantId: string): Promise<ConnectResult> {
+  const key = presenceKey(roomId, participantId);
+  const previous = presenceQueue.get(key) ?? Promise.resolve();
+
+  const run = previous
+    .catch(() => undefined)
+    .then(async () => {
+      let wanted = isLive(roomId, participantId);
+      let result = await setConnected(roomId, participantId, wanted);
+
+      /* They connected or left again while we were saving: save the newest state. */
+      while (result.status === 'ok' && isLive(roomId, participantId) !== wanted) {
+        wanted = isLive(roomId, participantId);
+        result = await setConnected(roomId, participantId, wanted);
+      }
+
+      return result;
+    });
+
+  presenceQueue.set(key, run);
+  void run.finally(() => {
+    if (presenceQueue.get(key) === run) presenceQueue.delete(key);
+  });
+
+  return run;
+}
+
+/* People shown as "went offline" in the history, so their return is logged too. */
+const loggedOffline = new Set<string>();
+/* Last camera/mic state per person, so only real changes are logged. */
+const lastMedia = new Map<string, { camera: boolean; mic: boolean }>();
+
 async function runPresenceCheck(io: Server, roomId: string): Promise<void> {
   try {
     const result = await enforcePresence(roomId);
@@ -90,8 +138,20 @@ async function runPresenceCheck(io: Server, roomId: string): Promise<void> {
       });
     }
 
+    for (const name of outcome.removedNames) {
+      logEvent(roomId, 'participant.timeout', `${name} was offline for 2 minutes and lost their seat`, name);
+    }
+
     if (outcome.newEditorId) {
       io.to(roomId).emit(SERVER_EVENTS.editChanged, { room: publicRoom, requesterId: null });
+
+      const heir = room.participants.find((p) => p.participantId === outcome.newEditorId);
+
+      logEvent(
+        roomId,
+        'edit.auto-transfer',
+        `The owner was offline for 2 minutes, so edit access passed to ${heir?.name ?? 'the guest'}`,
+      );
 
       for (const s of await socketsOf(io, roomId, outcome.newEditorId)) {
         s.emit(SERVER_EVENTS.notice, {
@@ -129,13 +189,28 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
     log.debug({ roomId, participantId, role, socketId: socket.id }, 'connected');
 
+    const key = presenceKey(roomId, participantId);
+
+    /* Registered before any await, so a disconnect racing this connect sees it. */
+    if (!liveSockets.has(key)) liveSockets.set(key, new Set());
+    liveSockets.get(key)!.add(socket.id);
+
+    /* Their name, for history lines. Filled in once the room loads. */
+    let myName = 'Someone';
+
     try {
       cancelPresenceCheck(roomId, participantId);
 
-      const result = await setConnected(roomId, participantId, true);
+      const result = await syncPresence(roomId, participantId);
 
       if (result.status === 'no-room') {
         socket.emit(SERVER_EVENTS.roomClosed, { reason: 'gone' });
+        socket.disconnect(true);
+        return;
+      }
+
+      if (result.status === 'ended') {
+        socket.emit(SERVER_EVENTS.roomClosed, { reason: 'ended' });
         socket.disconnect(true);
         return;
       }
@@ -148,6 +223,8 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
       const { room } = result;
       const self = room.participants.find((p) => p.participantId === participantId);
+
+      myName = self?.name ?? myName;
 
       if (self && self.admitted === false) {
         /* Waiting room: only the owner's name, and a way to give up. */
@@ -163,6 +240,10 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
       socket.join(roomId);
       socket.emit(SERVER_EVENTS.roomState, { room: toPublicRoom(room), you: participantId });
+
+      if (loggedOffline.delete(key)) {
+        logEvent(roomId, 'participant.online', `${myName} came back online`, myName);
+      }
       socket.to(roomId).emit(SERVER_EVENTS.participantJoined, { room: toPublicRoom(room) });
 
       /* Catches rules that came due while nobody was connected to act on them,
@@ -184,6 +265,7 @@ export function createSocketServer(httpServer: HttpServer): Server {
           const updated = await removeGuest(roomId, participantId);
 
           ack({ ok: true });
+          logEvent(roomId, 'participant.cancelled', `${myName} stopped waiting to join`, myName);
           io.to(roomId).emit(SERVER_EVENTS.participantRemoved, {
             room: toPublicRoom(updated),
             participantId,
@@ -211,8 +293,12 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
         if (payload?.admit) {
           const updated = await admitGuest(roomId, participantId, guestId);
+          const guestName = updated.participants.find((p) => p.participantId === guestId)?.name;
 
           ack({ ok: true });
+          logEvent(roomId, 'participant.joined', `${myName} let ${guestName ?? 'a guest'} in`, myName, {
+            guest: guestName,
+          });
           io.to(roomId).emit(SERVER_EVENTS.participantJoined, { room: toPublicRoom(updated) });
 
           /* Their client reconnects straight away and comes back as a member. */
@@ -228,9 +314,11 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
         if (room.ownerId !== participantId) throw new Error('Only the room owner can answer');
 
+        const guestName = room.participants.find((p) => p.participantId === guestId)?.name;
         const updated = await removeGuest(roomId, guestId);
 
         ack({ ok: true });
+        logEvent(roomId, 'participant.rejected', `${myName} declined ${guestName ?? 'a guest'}`, myName);
 
         for (const s of await socketsOf(io, roomId, guestId)) {
           s.emit(SERVER_EVENTS.joinRejected, {});
@@ -275,6 +363,7 @@ export function createSocketServer(httpServer: HttpServer): Server {
         });
 
         scheduleSourceSave(roomId, source);
+        trackCodeChange(roomId, participantId, myName, payload.changes);
       } catch (err) {
         fail(socket, err);
       }
@@ -290,6 +379,8 @@ export function createSocketServer(httpServer: HttpServer): Server {
     socket.on(CLIENT_EVENTS.editRequest, async () => {
       try {
         const room = await requestEdit(roomId, participantId);
+
+        logEvent(roomId, 'edit.requested', `${myName} asked for edit access`, myName);
         io.to(roomId).emit(SERVER_EVENTS.editRequested, {
           room: toPublicRoom(room),
           requesterId: participantId,
@@ -307,6 +398,17 @@ export function createSocketServer(httpServer: HttpServer): Server {
           Boolean(payload?.grant),
         );
 
+        const requesterName = room.participants.find((p) => p.participantId === requesterId)?.name;
+
+        logEvent(
+          roomId,
+          payload?.grant ? 'edit.granted' : 'edit.denied',
+          payload?.grant
+            ? `${myName} gave edit access to ${requesterName ?? 'the guest'}`
+            : `${myName} declined ${requesterName ?? 'the guest'}'s edit request`,
+          myName,
+        );
+
         const event = payload?.grant ? SERVER_EVENTS.editChanged : SERVER_EVENTS.editDenied;
         io.to(roomId).emit(event, { room: toPublicRoom(room), requesterId });
       } catch (err) {
@@ -316,7 +418,18 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
     socket.on(CLIENT_EVENTS.editRelease, async () => {
       try {
+        flushCodeEdits(roomId);
+
         const room = await reclaimEdit(roomId, participantId);
+
+        logEvent(
+          roomId,
+          'edit.returned',
+          room.ownerId === participantId
+            ? `${myName} took back edit access`
+            : `${myName} handed edit access back`,
+          myName,
+        );
         io.to(roomId).emit(SERVER_EVENTS.editChanged, {
           room: toPublicRoom(room),
           requesterId: null,
@@ -327,16 +440,31 @@ export function createSocketServer(httpServer: HttpServer): Server {
     });
 
     socket.on(CLIENT_EVENTS.mediaState, (payload: { camera?: boolean; mic?: boolean }) => {
-      socket.to(roomId).emit(SERVER_EVENTS.mediaState, {
-        participantId,
-        camera: Boolean(payload?.camera),
-        mic: Boolean(payload?.mic),
-      });
+      const camera = Boolean(payload?.camera);
+      const mic = Boolean(payload?.mic);
+      const before = lastMedia.get(key);
+
+      if (before && before.camera !== camera) {
+        logEvent(roomId, 'media.camera', `${myName} turned camera ${camera ? 'on' : 'off'}`, myName);
+      }
+
+      if (before && before.mic !== mic) {
+        logEvent(roomId, 'media.mic', `${myName} ${mic ? 'unmuted' : 'muted'} their mic`, myName);
+      }
+
+      lastMedia.set(key, { camera, mic });
+
+      socket.to(roomId).emit(SERVER_EVENTS.mediaState, { participantId, camera, mic });
     });
 
     /* WebRTC is peer-to-peer; the server only introduces the two sides.
        The owner is the impolite peer and always creates the offer. */
     socket.on(CLIENT_EVENTS.rtcReady, () => {
+      if (!lastMedia.has(key)) {
+        logEvent(roomId, 'media.started', `${myName} started their camera and mic`, myName);
+        lastMedia.set(key, { camera: true, mic: true });
+      }
+
       socket.to(roomId).emit(SERVER_EVENTS.rtcPeerReady, { participantId, role });
     });
 
@@ -352,17 +480,23 @@ export function createSocketServer(httpServer: HttpServer): Server {
         const room = await getRoomOrThrow(roomId);
 
         if (room.ownerId === participantId) {
-          await closeRoom(roomId);
+          const outcome = await closeRoom(roomId, myName);
+
           ack({ ok: true });
-          socket.to([roomId, lobbyOf(roomId)]).emit(SERVER_EVENTS.roomClosed, { reason: 'owner-left' });
+          socket
+            .to([roomId, lobbyOf(roomId)])
+            .emit(SERVER_EVENTS.roomClosed, { reason: 'owner-left', kept: outcome === 'ended' });
           io.in([roomId, lobbyOf(roomId)]).disconnectSockets(true);
           log.info({ roomId }, 'owner closed the room');
           return;
         }
 
+        flushCodeEdits(roomId, participantId);
+
         const updated = await removeGuest(roomId, participantId);
 
         ack({ ok: true });
+        logEvent(roomId, 'participant.left', `${myName} left the room`, myName);
         io.to(roomId).emit(SERVER_EVENTS.participantRemoved, {
           room: toPublicRoom(updated),
           participantId,
@@ -392,9 +526,14 @@ export function createSocketServer(httpServer: HttpServer): Server {
           return;
         }
 
+        const targetName = room.participants.find((p) => p.participantId === targetId)?.name;
+
+        flushCodeEdits(roomId, targetId);
+
         const updated = await removeGuest(roomId, targetId);
 
         ack({ ok: true });
+        logEvent(roomId, 'participant.kicked', `${myName} removed ${targetName ?? 'the guest'}`, myName);
 
         for (const s of await socketsOf(io, roomId, targetId)) {
           s.emit(SERVER_EVENTS.roomRemoved, { reason: 'kicked' });
@@ -415,18 +554,37 @@ export function createSocketServer(httpServer: HttpServer): Server {
 
     async function onDisconnect(reason: string) {
       log.debug({ roomId, participantId, reason }, 'disconnected');
+
+      /* Synchronous, before any await, so a reconnect racing this one is seen. */
+      const sockets = liveSockets.get(key);
+
+      sockets?.delete(socket.id);
+      if (sockets && sockets.size === 0) liveSockets.delete(key);
+
       try {
         /* Another tab of theirs is still here, so they haven't really gone. */
-        if ((await socketsOf(io, roomId, participantId)).length > 0) return;
+        if (isLive(roomId, participantId)) return;
 
-        const result = await setConnected(roomId, participantId, false);
+        flushCodeEdits(roomId, participantId);
+        /* The next "started camera" after they come back is a real event. */
+        lastMedia.delete(key);
 
-        if (result.status === 'ok') {
+        const result = await syncPresence(roomId, participantId);
+
+        /* Only announce it if they're still gone once the save landed. */
+        if (result.status === 'ok' && !isLive(roomId, participantId)) {
           socket.to(roomId).emit(SERVER_EVENTS.participantLeft, {
             room: toPublicRoom(result.room),
             participantId,
           });
           schedulePresenceCheck(io, roomId, participantId);
+
+          const stillMember = result.room.participants.some((p) => p.participantId === participantId);
+
+          if (stillMember) {
+            loggedOffline.add(key);
+            logEvent(roomId, 'participant.offline', `${myName} went offline`, myName);
+          }
         }
       } catch (err) {
         log.error({ err, roomId, participantId }, 'disconnect cleanup failed');
