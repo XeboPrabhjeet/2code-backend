@@ -20,6 +20,10 @@ const participantSchema = new Schema(
     name: { type: String, required: true, trim: true, maxlength: 40 },
     role: { type: String, enum: ['owner', 'guest'], required: true },
     connected: { type: Boolean, default: false },
+    /* False while a guest waits in the lobby for the owner to let them in. */
+    admitted: { type: Boolean, default: true },
+    /* When they last went offline; drives the 2-minute presence rules. */
+    disconnectedAt: { type: Date, default: null },
     joinedAt: { type: Date, default: () => new Date() },
   },
   { _id: false },

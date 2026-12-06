@@ -35,6 +35,16 @@ export function scheduleSourceSave(roomId: string, source: string): void {
   pending.set(roomId, { source, timer });
 }
 
+/* The room is being deleted: drop unsaved text so a late flush can't touch it. */
+export function discardSourceSave(roomId: string): void {
+  const entry = pending.get(roomId);
+
+  if (!entry) return;
+
+  clearTimeout(entry.timer);
+  pending.delete(roomId);
+}
+
 /* Must be awaited before the write lock moves, or the outgoing editor's last
    keystrokes are lost. */
 export async function flushSourceSave(roomId: string): Promise<void> {

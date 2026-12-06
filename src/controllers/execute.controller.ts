@@ -3,10 +3,10 @@ import { z } from 'zod';
 
 import { env } from '../config/env';
 import { executor } from '../services/executor';
-import { getRoomOrThrow } from '../services/room.service';
+import { getRoomOrThrow, isAdmitted } from '../services/room.service';
 import { emitToRoom } from '../realtime/io';
 import { SERVER_EVENTS } from '../realtime/events';
-import { badRequest, conflict } from '../utils/httpError';
+import { badRequest, conflict, forbidden } from '../utils/httpError';
 import { childLogger } from '../utils/logger';
 
 const log = childLogger('execute');
@@ -33,6 +33,11 @@ export async function postExecute(req: Request, res: Response): Promise<void> {
 
   /* Confirms the room still exists and refuses runs against an expired one. */
   const room = await getRoomOrThrow(roomId);
+
+  /* A removed participant's token is still signed, so check they're still in. */
+  if (!isAdmitted(room, participantId)) {
+    throw forbidden('You are not in this room');
+  }
 
   if (runningRooms.has(roomId)) {
     throw conflict('A run is already in progress for this room');

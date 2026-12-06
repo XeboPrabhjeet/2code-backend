@@ -32,6 +32,9 @@ export const env = {
   /* Idle rooms are reaped by a Mongo TTL index on `lastActiveAt`. */
   roomTtlSeconds: Number(process.env.ROOM_TTL_SECONDS ?? 60 * 60 * 24),
   roomCapacity: 2,
+  /* How long someone may be offline before a guest's seat is freed, or an
+     owner's edit access passes to the guest. */
+  presenceGraceMs: Number(process.env.PRESENCE_GRACE_MS ?? 2 * 60_000),
 
   executor: {
     /* 'docker' runs locally with zero setup; 'judge0' is the deployment path. */

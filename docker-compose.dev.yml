@@ -1,0 +1,41 @@
+x-logging: &default-logging
+  logging:
+    driver: json-file
+    options:
+      max-size: 20m
+      max-file: "3"
+
+services:
+  backend:
+    build: .
+    network_mode: host
+    env_file: .env
+    environment:
+      NODE_ENV: development
+      PORT: "5001"
+      EXECUTOR_DRIVER: judge0 
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5001/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    <<: *default-logging
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.8
+    network_mode: host
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in backend/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+    <<: *default-logging
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

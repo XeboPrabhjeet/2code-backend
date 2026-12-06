@@ -3,6 +3,19 @@ import { pinoHttp } from 'pino-http';
 
 import { env, isDev } from '../config/env';
 
+/* pino-pretty is a devDependency, so it's absent from the production image even if
+   NODE_ENV=development is set there. Fall back to JSON instead of crashing. */
+function hasPinoPretty(): boolean {
+  try {
+    require.resolve('pino-pretty');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const usePretty = isDev && hasPinoPretty();
+
 /* JSON lines in production (ship to any log collector); pretty, colored output in dev. */
 export const logger = pino({
   level: env.logLevel,
@@ -19,7 +32,7 @@ export const logger = pino({
     ],
     censor: '[redacted]',
   },
-  ...(isDev && {
+  ...(usePretty && {
     transport: {
       target: 'pino-pretty',
       options: { colorize: true, translateTime: 'SYS:HH:MM:ss.l', ignore: 'pid,hostname,service' },
