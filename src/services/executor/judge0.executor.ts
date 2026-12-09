@@ -51,6 +51,11 @@ export const judge0Executor: Executor = {
       headers['X-RapidAPI-Key'] = env.executor.judge0Key;
     }
 
+    /* RapidAPI also wants to know which API on its gateway you're calling. */
+    if (url.hostname.endsWith('.rapidapi.com')) {
+      headers['X-RapidAPI-Host'] = url.hostname;
+    }
+
     try {
       const response = await fetch(url, {
         method: 'POST',

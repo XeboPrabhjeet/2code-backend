@@ -43,8 +43,9 @@ export const env = {
   presenceGraceMs: Number(process.env.PRESENCE_GRACE_MS ?? 2 * 60_000),
 
   executor: {
-    /* 'docker' runs locally with zero setup; 'judge0' is the deployment path. */
-    driver: (process.env.EXECUTOR_DRIVER ?? 'docker') as 'docker' | 'judge0',
+    /* 'docker' runs locally with zero setup; 'judge0' (self-hosted or RapidAPI)
+       and 'jdoodle' (hosted API) are the deployment paths. */
+    driver: (process.env.EXECUTOR_DRIVER ?? 'docker') as 'docker' | 'judge0' | 'jdoodle',
     timeoutMs: Number(process.env.EXECUTOR_TIMEOUT_MS ?? 10_000),
     memoryMb: Number(process.env.EXECUTOR_MEMORY_MB ?? 256),
     maxOutputBytes: Number(process.env.EXECUTOR_MAX_OUTPUT_BYTES ?? 64 * 1024),
@@ -57,6 +58,13 @@ export const env = {
     judge0LanguageId: Number(
       process.env.JUDGE0_LANGUAGE_ID ?? 54,
     ),
+
+    /* From https://www.jdoodle.com/subscribe-api — keep the secret server-side. */
+    jdoodleClientId: process.env.JDOODLE_CLIENT_ID ?? '',
+    jdoodleClientSecret: process.env.JDOODLE_CLIENT_SECRET ?? '',
+    /* JDoodle's language code and compiler version index (see their language list). */
+    jdoodleLanguage: process.env.JDOODLE_LANGUAGE ?? 'cpp17',
+    jdoodleVersionIndex: process.env.JDOODLE_VERSION_INDEX ?? '0',
   },
 } as const;
 

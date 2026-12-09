@@ -13,7 +13,7 @@ services:
     environment:
       NODE_ENV: development
       PORT: "5001"
-      EXECUTOR_DRIVER: judge0 
+      EXECUTOR_DRIVER: jdoodle 
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5001/api/health"]
       interval: 30s
